@@ -321,7 +321,10 @@ const I18N = {
             stain_cooking_oil: "Used Cooking Oil",
             stain_ballpen_ink: "Black Ballpen Ink",
             stain_mud: "Mud",
-            stain_unknown: "Unknown Stain"
+            stain_unknown: "Unknown Stain",
+            status_pending: "Pending",
+            status_in_progress: "In Progress",
+            status_treated: "Treated"
         },
         hil: {
             app_title: "StainScan",
@@ -409,7 +412,10 @@ const I18N = {
             stain_cooking_oil: "Gingamit nga Mantika sa Pagluto",
             stain_ballpen_ink: "Itom nga Tinta sang Ballpen",
             stain_mud: "Lapok",
-            stain_unknown: "Wala Mahibal-an nga Digo"
+            stain_unknown: "Wala Mahibal-an nga Digo",
+            status_pending: "Naghulat",
+            status_in_progress: "Naga-uswag",
+            status_treated: "Natinluan"
         }
     },
     t(key) {
@@ -421,6 +427,24 @@ const I18N = {
             return this.translations.en[key];
         }
         return key;
+    },
+    tStatus(status, progressPercent = null) {
+        if (!status) return this.currentLang === "hil" ? "Naghulat" : "Pending";
+        const s = String(status).trim().toLowerCase();
+        if (s === "treated") {
+            return this.currentLang === "hil" ? "Natinluan" : "Treated";
+        }
+        if (s === "in progress" || s === "in-progress" || s === "in_progress") {
+            const base = this.currentLang === "hil" ? "Naga-uswag" : "In Progress";
+            if (progressPercent !== null && progressPercent !== undefined && progressPercent > 0) {
+                return `${base} (${progressPercent}%)`;
+            }
+            return base;
+        }
+        if (s === "pending") {
+            return this.currentLang === "hil" ? "Naghulat" : "Pending";
+        }
+        return status;
     },
     tStain(stain) {
         if (!stain) return "";
@@ -579,6 +603,27 @@ class DataStore {
                         item.stain = (item.stain === "Unidentified Object" || item.stain_type === "Unidentified Object") ? "Unidentified Object" : "Unidentified Object";
                         item.fabric = "N/A";
                     }
+                    const scanKey = item.id || item._id;
+                    if (scanKey) {
+                        try {
+                            const cached = JSON.parse(localStorage.getItem(`stainscan_checklist_${scanKey}`));
+                            if (cached) {
+                                if (Array.isArray(cached.checked_steps) && (!Array.isArray(item.checked_steps) || item.checked_steps.length < cached.checked_steps.length)) {
+                                    item.checked_steps = cached.checked_steps;
+                                    item.completed_steps = cached.checked_steps;
+                                }
+                                if (cached.progress_percent !== undefined && (item.progress_percent === undefined || item.progress_percent < cached.progress_percent)) {
+                                    item.progress_percent = cached.progress_percent;
+                                }
+                                if (cached.total_steps !== undefined && !item.total_steps) {
+                                    item.total_steps = cached.total_steps;
+                                }
+                                if (cached.status && item.status !== "Treated") {
+                                    item.status = cached.status;
+                                }
+                            }
+                        } catch (e) {}
+                    }
                     return item;
                 });
                 localStorage.setItem(`stainscan_history_${email}`, JSON.stringify(scans));
@@ -645,6 +690,31 @@ class DataStore {
                     modified = true;
                 }
             }
+            const scanKey = item.id || item._id;
+            if (scanKey) {
+                try {
+                    const cached = JSON.parse(localStorage.getItem(`stainscan_checklist_${scanKey}`));
+                    if (cached) {
+                        if (Array.isArray(cached.checked_steps) && (!Array.isArray(item.checked_steps) || item.checked_steps.length !== cached.checked_steps.length)) {
+                            item.checked_steps = cached.checked_steps;
+                            item.completed_steps = cached.checked_steps;
+                            modified = true;
+                        }
+                        if (cached.progress_percent !== undefined && item.progress_percent !== cached.progress_percent) {
+                            item.progress_percent = cached.progress_percent;
+                            modified = true;
+                        }
+                        if (cached.total_steps !== undefined && item.total_steps !== cached.total_steps) {
+                            item.total_steps = cached.total_steps;
+                            modified = true;
+                        }
+                        if (cached.status && item.status !== "Treated" && item.status !== cached.status) {
+                            item.status = cached.status;
+                            modified = true;
+                        }
+                    }
+                } catch (e) {}
+            }
             return item;
         });
         if (modified) {
@@ -671,20 +741,26 @@ class DataStore {
         }
     }
 
-    static async updateScanStatusCloud(scanId, status) {
+    static async updateScanProgressCloud(scanId, updateData) {
+        if (!scanId) return null;
         try {
             const res = await fetch(this.getApiUrl(`/api/scans/${scanId}`), {
-                method: "PUT",
+                method: "PATCH",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ status })
+                body: JSON.stringify(updateData)
             });
             if (res.ok) {
                 return await res.json();
             }
         } catch (e) {
-            console.error(`Failed to update scan status for ${scanId} in cloud:`, e);
+            console.warn(`Could not sync scan progress for ${scanId} to cloud:`, e);
         }
         return null;
+    }
+
+    static async updateScanStatusCloud(scanId, statusOrData) {
+        const payload = typeof statusOrData === "string" ? { status: statusOrData } : (statusOrData || {});
+        return this.updateScanProgressCloud(scanId, payload);
     }
 }
 
@@ -807,6 +883,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // --- Navigation / Routing Router ---
     function navigateTo(screenId) {
+        if (typeof closeGuideModal === "function" && guideModal && guideModal.style.display !== "none") {
+            closeGuideModal();
+        }
+
         // Enforce Authentication
         if (!currentUser && screenId !== "screen-auth") {
             navigateTo("screen-auth");
@@ -1157,8 +1237,9 @@ document.addEventListener("DOMContentLoaded", () => {
             }
 
             const formattedDate = new Date(item.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-            const statusText = item.status || "Pending";
-            const statusClass = statusText.toLowerCase();
+            const rawStatus = item.status || "Pending";
+            const statusClass = rawStatus.toLowerCase().replace(/[\s_]+/g, "-");
+            const displayStatus = I18N.tStatus(rawStatus, item.progress_percent);
 
             itemEl.innerHTML = `
                 <div class="scan-item-left">
@@ -1170,7 +1251,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 </div>
                 <div class="scan-item-right">
                     <span class="scan-conf">${confVal}% AI</span>
-                    <span class="scan-status-tag ${statusClass}">${statusText}</span>
+                    <span class="scan-status-tag ${statusClass}">${displayStatus}</span>
                 </div>
             `;
 
@@ -1756,7 +1837,8 @@ document.addEventListener("DOMContentLoaded", () => {
             const fabricText = (item.fabric || "").toLowerCase();
             const statusText = (item.status || "").toLowerCase();
             const displayTitle = (I18N.tStain(item.stain) || "").toLowerCase();
-            const matchesSearch = !searchQuery || stainText.includes(searchQuery) || fabricText.includes(searchQuery) || statusText.includes(searchQuery) || displayTitle.includes(searchQuery);
+            const statusDisplay = (I18N.tStatus(item.status || "Pending", item.progress_percent) || "").toLowerCase();
+            const matchesSearch = !searchQuery || stainText.includes(searchQuery) || fabricText.includes(searchQuery) || statusText.includes(searchQuery) || displayTitle.includes(searchQuery) || statusDisplay.includes(searchQuery);
             const matchesFilter = activeFilter === "all" || item.stain === activeFilter;
             return matchesSearch && matchesFilter;
         });
@@ -1798,8 +1880,9 @@ document.addEventListener("DOMContentLoaded", () => {
             }
 
             const formattedDate = new Date(item.timestamp).toLocaleDateString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-            const statusText = item.status || "Pending";
-            const statusClass = statusText.toLowerCase();
+            const rawStatus = item.status || "Pending";
+            const statusClass = rawStatus.toLowerCase().replace(/[\s_]+/g, "-");
+            const displayStatus = I18N.tStatus(rawStatus, item.progress_percent);
 
             itemEl.innerHTML = `
                 <div class="scan-item-left">
@@ -1811,7 +1894,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 </div>
                 <div class="scan-item-right">
                     <span class="scan-conf">${confVal}% AI</span>
-                    <span class="scan-status-tag ${statusClass}">${statusText}</span>
+                    <span class="scan-status-tag ${statusClass}">${displayStatus}</span>
                 </div>
             `;
 
@@ -1915,10 +1998,40 @@ document.addEventListener("DOMContentLoaded", () => {
             modalMaterialsList.appendChild(chip);
         });
 
+        // Determine saved checklist progress
+        let savedCheckedIndices = [];
+        let isAlreadyTreated = historyItem.status === "Treated";
+
+        if (isAlreadyTreated) {
+            savedCheckedIndices = (recipe.steps || []).map((_, i) => i);
+        } else {
+            if (Array.isArray(historyItem.checked_steps)) {
+                savedCheckedIndices = historyItem.checked_steps.slice();
+            } else if (Array.isArray(historyItem.completed_steps)) {
+                savedCheckedIndices = historyItem.completed_steps.slice();
+            } else {
+                try {
+                    const cached = JSON.parse(localStorage.getItem(`stainscan_checklist_${activeGuideScanId}`));
+                    if (cached && Array.isArray(cached.checked_steps)) {
+                        savedCheckedIndices = cached.checked_steps.slice();
+                        if (cached.status === "Treated") {
+                            isAlreadyTreated = true;
+                            savedCheckedIndices = (recipe.steps || []).map((_, i) => i);
+                        }
+                    }
+                } catch (e) {}
+            }
+        }
+
         modalStepsList.innerHTML = "";
         recipe.steps.forEach((stepText, idx) => {
             const stepEl = document.createElement("div");
             stepEl.className = "step-checklist-item";
+            stepEl.setAttribute("data-step-index", idx);
+            if (savedCheckedIndices.includes(idx)) {
+                stepEl.classList.add("checked");
+            }
+
             stepEl.innerHTML = `
                 <div class="step-checkbox"><i class="fas fa-check"></i></div>
                 <div class="step-text-wrap">
@@ -1928,39 +2041,123 @@ document.addEventListener("DOMContentLoaded", () => {
             `;
 
             stepEl.addEventListener("click", () => {
+                if (historyItem.status === "Treated") {
+                    return; // Completed treatments stay checked
+                }
                 stepEl.classList.toggle("checked");
-                updateChecklistProgress();
+                updateChecklistProgress(true);
             });
 
             modalStepsList.appendChild(stepEl);
         });
 
-        if (historyItem.status === "Treated") {
-            document.querySelectorAll(".step-checklist-item").forEach(item => item.classList.add("checked"));
+        if (isAlreadyTreated) {
             btnCompleteTreatment.disabled = true;
+            btnCompleteTreatment.classList.remove("active");
             btnCompleteTreatment.innerHTML = `<i class="fas fa-check-double"></i> <span>${I18N.t("treatment_completed_status")}</span>`;
         } else {
             btnCompleteTreatment.disabled = true;
+            btnCompleteTreatment.classList.remove("active");
             btnCompleteTreatment.innerHTML = `<i class="fas fa-circle-check"></i> <span data-i18n="btn_mark_treatment_completed">${I18N.t("btn_mark_treatment_completed")}</span>`;
         }
 
-        updateChecklistProgress();
+        updateChecklistProgress(false);
         guideModal.style.display = "flex";
     }
 
-    function updateChecklistProgress() {
-        const total = document.querySelectorAll(".step-checklist-item").length;
-        const checked = document.querySelectorAll(".step-checklist-item.checked").length;
-        const percent = total > 0 ? Math.round((checked / total) * 100) : 0;
+    function persistChecklistProgress(checkedIndices, percent, total, isAlreadyTreated) {
+        if (!activeGuideScanId) return;
+
+        const newStatus = isAlreadyTreated
+            ? "Treated"
+            : (checkedIndices.length > 0 ? "In Progress" : "Pending");
+
+        // 1. Update in-memory active item
+        if (activeGuideItem) {
+            activeGuideItem.checked_steps = checkedIndices;
+            activeGuideItem.completed_steps = checkedIndices;
+            activeGuideItem.progress_percent = percent;
+            activeGuideItem.total_steps = total;
+            activeGuideItem.status = newStatus;
+        }
+
+        // 2. Update active scanResultData if applicable
+        if (scanResultData && (scanResultData.id === activeGuideScanId || scanResultData._id === activeGuideScanId)) {
+            scanResultData.checked_steps = checkedIndices;
+            scanResultData.completed_steps = checkedIndices;
+            scanResultData.progress_percent = percent;
+            scanResultData.total_steps = total;
+            scanResultData.status = newStatus;
+        }
+
+        // 3. Save to dedicated local storage cache for instant offline responsiveness
+        try {
+            localStorage.setItem(`stainscan_checklist_${activeGuideScanId}`, JSON.stringify({
+                checked_steps: checkedIndices,
+                completed_steps: checkedIndices,
+                progress_percent: percent,
+                total_steps: total,
+                status: newStatus,
+                updated_at: new Date().toISOString()
+            }));
+        } catch (e) {
+            console.warn("Could not save checklist progress cache:", e);
+        }
+
+        // 4. Update in local history cache
+        const history = DataStore.getHistory();
+        const itemIdx = history.findIndex(h => (h.id === activeGuideScanId || h._id === activeGuideScanId));
+        if (itemIdx !== -1) {
+            history[itemIdx].checked_steps = checkedIndices;
+            history[itemIdx].completed_steps = checkedIndices;
+            history[itemIdx].progress_percent = percent;
+            history[itemIdx].total_steps = total;
+            history[itemIdx].status = newStatus;
+            DataStore.saveHistory(history);
+        } else if (activeGuideItem || scanResultData) {
+            const itemToSave = Object.assign({}, activeGuideItem || scanResultData, {
+                id: activeGuideScanId,
+                checked_steps: checkedIndices,
+                completed_steps: checkedIndices,
+                progress_percent: percent,
+                total_steps: total,
+                status: newStatus
+            });
+            history.unshift(itemToSave);
+            DataStore.saveHistory(history);
+        }
+
+        // 5. Asynchronously sync progress with backend
+        DataStore.updateScanProgressCloud(activeGuideScanId, {
+            status: newStatus,
+            treatment_status: newStatus,
+            checked_steps: checkedIndices,
+            completed_steps: checkedIndices,
+            progress_percent: percent,
+            total_steps: total
+        });
+    }
+
+    function updateChecklistProgress(persist = false) {
+        const stepElements = document.querySelectorAll(".step-checklist-item");
+        const total = stepElements.length;
+        const checkedIndices = [];
+        stepElements.forEach((el, idx) => {
+            if (el.classList.contains("checked")) {
+                checkedIndices.push(idx);
+            }
+        });
+        const checkedCount = checkedIndices.length;
+        const percent = total > 0 ? Math.round((checkedCount / total) * 100) : 0;
 
         modalProgressPercent.textContent = `${percent}%`;
         modalProgressBarFill.style.width = `${percent}%`;
 
-        const isAllChecked = (total > 0 && checked === total);
+        const isAllChecked = (total > 0 && checkedCount === total);
 
         // Check if current active scan is already marked Treated
         const history = DataStore.getHistory();
-        const activeItem = history.find(h => (h.id === activeGuideScanId || h._id === activeGuideScanId));
+        const activeItem = (activeGuideScanId ? history.find(h => (h.id === activeGuideScanId || h._id === activeGuideScanId)) : null) || activeGuideItem;
         const isAlreadyTreated = activeItem && activeItem.status === "Treated";
 
         if (isAlreadyTreated) {
@@ -1977,9 +2174,30 @@ document.addEventListener("DOMContentLoaded", () => {
                 btnCompleteTreatment.innerHTML = `<i class="fas fa-circle-check"></i> <span data-i18n="btn_mark_treatment_completed">${I18N.t("btn_mark_treatment_completed")}</span>`;
             }
         }
+
+        if (persist && activeGuideScanId) {
+            persistChecklistProgress(checkedIndices, percent, total, isAlreadyTreated);
+        }
     }
 
     function closeGuideModal() {
+        if (activeGuideScanId) {
+            const stepElements = document.querySelectorAll(".step-checklist-item");
+            const total = stepElements.length;
+            const checkedIndices = [];
+            stepElements.forEach((el, idx) => {
+                if (el.classList.contains("checked")) {
+                    checkedIndices.push(idx);
+                }
+            });
+            const percent = total > 0 ? Math.round((checkedIndices.length / total) * 100) : 0;
+            const history = DataStore.getHistory();
+            const activeItem = (activeGuideScanId ? history.find(h => (h.id === activeGuideScanId || h._id === activeGuideScanId)) : null) || activeGuideItem;
+            const isAlreadyTreated = activeItem && activeItem.status === "Treated";
+            
+            persistChecklistProgress(checkedIndices, percent, total, isAlreadyTreated);
+        }
+
         guideModal.style.display = "none";
         activeGuideScanId = null;
         activeGuideItem = null;
@@ -1989,6 +2207,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
     document.getElementById("btnCloseModal").addEventListener("click", closeGuideModal);
     document.getElementById("btnCancelModal").addEventListener("click", closeGuideModal);
+    if (guideModal) {
+        guideModal.addEventListener("click", (e) => {
+            if (e.target === guideModal) {
+                closeGuideModal();
+            }
+        });
+    }
 
     btnCompleteTreatment.addEventListener("click", async () => {
         console.log("Complete Treatment button clicked.");
@@ -2011,16 +2236,25 @@ document.addEventListener("DOMContentLoaded", () => {
             const completionTimestamp = new Date().toISOString();
             const scanImage = currentItem.image || selectedImageBase64 || "";
 
+            const allStepElements = document.querySelectorAll(".step-checklist-item");
+            const allStepIndices = Array.from(allStepElements).map((_, i) => i);
+            const totalStepsCount = allStepIndices.length || 4;
+
             // 1. Update local storage cache first for instant UI feedback
             const history = DataStore.getHistory();
             const itemIdx = history.findIndex(h => (h.id === scanId || h._id === scanId));
 
             if (itemIdx !== -1) {
                 history[itemIdx].status = "Treated";
+                history[itemIdx].treatment_status = "Treated";
                 history[itemIdx].stain = stainName;
                 history[itemIdx].fabric = fabricType;
                 history[itemIdx].confidence = confidenceScore;
                 history[itemIdx].timestamp = completionTimestamp;
+                history[itemIdx].checked_steps = allStepIndices;
+                history[itemIdx].completed_steps = allStepIndices;
+                history[itemIdx].progress_percent = 100;
+                history[itemIdx].total_steps = totalStepsCount;
                 DataStore.saveHistory(history);
                 console.log(`Local storage updated: marked scan ID ${scanId} as Treated.`);
             } else {
@@ -2031,16 +2265,32 @@ document.addEventListener("DOMContentLoaded", () => {
                     fabric: fabricType,
                     confidence: confidenceScore,
                     status: "Treated",
+                    treatment_status: "Treated",
                     timestamp: completionTimestamp,
-                    image: scanImage
+                    image: scanImage,
+                    checked_steps: allStepIndices,
+                    completed_steps: allStepIndices,
+                    progress_percent: 100,
+                    total_steps: totalStepsCount
                 };
                 history.unshift(newLocalItem);
                 DataStore.saveHistory(history.slice(0, 10));
                 console.log(`Local storage updated: added new Treated scan ID ${scanId}.`);
             }
 
-            // 2. Prepare comprehensive payload matching requirements:
-            // stain name, confidence percentage, fabric type, treatment status ("Treated"), user email/ID, and timestamp
+            // Also update dedicated checklist cache
+            try {
+                localStorage.setItem(`stainscan_checklist_${scanId}`, JSON.stringify({
+                    checked_steps: allStepIndices,
+                    completed_steps: allStepIndices,
+                    progress_percent: 100,
+                    total_steps: totalStepsCount,
+                    status: "Treated",
+                    updated_at: completionTimestamp
+                }));
+            } catch (e) {}
+
+            // 2. Prepare comprehensive payload matching requirements
             const completionPayload = {
                 id: scanId,
                 scan_id: scanId,
@@ -2051,11 +2301,14 @@ document.addEventListener("DOMContentLoaded", () => {
                 treatment_status: "Treated",
                 email: userEmail,
                 timestamp: completionTimestamp,
-                image: scanImage
+                image: scanImage,
+                checked_steps: allStepIndices,
+                completed_steps: allStepIndices,
+                progress_percent: 100,
+                total_steps: totalStepsCount
             };
 
             // 3. Send asynchronous POST request to live Render backend endpoints
-            // Supports /api/scans/save and /api/treatment-complete
             const endpoints = ["/api/scans/save", "/api/treatment-complete", "/api/scans"];
             let syncedToCloud = false;
 
@@ -2078,7 +2331,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
             // Also try updateScanStatusCloud as safety fallback
             if (!syncedToCloud) {
-                DataStore.updateScanStatusCloud(scanId, "Treated").catch(() => {});
+                DataStore.updateScanStatusCloud(scanId, completionPayload).catch(() => {});
             }
 
             // Log activity to user actions list
@@ -2099,8 +2352,14 @@ document.addEventListener("DOMContentLoaded", () => {
             renderDashboard();
             renderHistory();
 
-            // c. Automatically redirect the user back to the 'Analyze Fabric Stain' view
-            navigateTo("screen-scan");
+            // Check if user was on the history screen
+            const wasOnHistoryScreen = document.getElementById("screen-history") && document.getElementById("screen-history").classList.contains("active");
+            if (wasOnHistoryScreen) {
+                navigateTo("screen-history");
+            } else {
+                // c. Automatically redirect the user back to the 'Analyze Fabric Stain' view
+                navigateTo("screen-scan");
+            }
 
         } catch (err) {
             console.error("Error executing Complete Treatment click handler:", err);

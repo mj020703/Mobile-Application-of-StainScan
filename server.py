@@ -45,7 +45,7 @@ except Exception as cv_err:
     cv2 = None
 
 IMAGE_SIZE           = (224, 224)                 # Exact match with MobileNetV2 input shape
-MODEL_PATH           = "stainscan_model_v3_balanced.keras"  # Primary retrained model file
+MODEL_PATH           = "stainscan_model_v4_1_improved.keras"  # Primary retrained model file
 CONFIDENCE_THRESHOLD = 0.70                       # 70% confidence threshold for Out-of-Distribution guardrail (accommodates mobile angles/lighting)
 LOADED_MODEL_FILE    = None
 LAST_MODEL_ERROR     = None
@@ -1576,6 +1576,10 @@ def api_scans():
             "confidence": conf_num,
             "timestamp": data.get("timestamp", datetime.utcnow().isoformat()),
             "status": data.get("status", "Pending"),
+            "checked_steps": data.get("checked_steps", []),
+            "completed_steps": data.get("completed_steps", data.get("checked_steps", [])),
+            "progress_percent": int(data.get("progress_percent", 0)),
+            "total_steps": int(data.get("total_steps", 0)),
             "image": data.get("image", "")
         }
         
@@ -1617,32 +1621,74 @@ def api_update_scan(scan_id):
     if request.method == "OPTIONS":
         return jsonify({"status": "ok"})
         
-    data = request.get_json()
-    if not data or "status" not in data:
-        return jsonify({"error": "Missing status parameter"}), 400
+    data = request.get_json(silent=True) or {}
+    if not data:
+        return jsonify({"error": "Missing data payload"}), 400
         
-    new_status = data["status"]
+    update_fields = {}
+    if "status" in data:
+        update_fields["status"] = data["status"]
+        if "treatment_status" not in data:
+            update_fields["treatment_status"] = data["status"]
+    if "treatment_status" in data:
+        update_fields["treatment_status"] = data["treatment_status"]
+        if "status" not in update_fields:
+            update_fields["status"] = data["treatment_status"]
+
+    if "checked_steps" in data:
+        update_fields["checked_steps"] = data["checked_steps"]
+        update_fields["completed_steps"] = data["checked_steps"]
+    elif "completed_steps" in data:
+        update_fields["checked_steps"] = data["completed_steps"]
+        update_fields["completed_steps"] = data["completed_steps"]
+
+    if "progress_percent" in data:
+        try:
+            update_fields["progress_percent"] = int(data["progress_percent"])
+        except (ValueError, TypeError):
+            update_fields["progress_percent"] = 0
+
+    if "total_steps" in data:
+        try:
+            update_fields["total_steps"] = int(data["total_steps"])
+        except (ValueError, TypeError):
+            update_fields["total_steps"] = 0
+
+    if not update_fields:
+        return jsonify({"error": "No valid fields to update"}), 400
+
+    new_status = update_fields.get("status")
     
     def _op(d):
         from bson.objectid import ObjectId
         query = {"$or": [{"_id": ObjectId(scan_id)}, {"id": scan_id}]} if ObjectId.is_valid(scan_id) else {"$or": [{"id": scan_id}, {"_id": scan_id}]}
-        res = d["scans"].update_one(query, {"$set": {"status": new_status}})
+        res = d["scans"].update_one(query, {"$set": update_fields})
+        try:
+            if "history" in d.list_collection_names():
+                d["history"].update_one(query, {"$set": update_fields})
+        except Exception:
+            pass
         return res.matched_count > 0
 
     def _fb():
-        scan = next((s for s in mock_db["scans"] if s.get("id") == scan_id or s.get("_id") == scan_id), None)
+        scan = next((s for s in mock_db["scans"] if s.get("id") == scan_id or str(s.get("_id")) == str(scan_id)), None)
         if scan:
-            scan["status"] = new_status
+            scan.update(update_fields)
             _save_scans_file()
             return True
         return False
 
     updated = execute_db_operation(_op, fallback_fn=_fb)
     if updated:
+        scan = next((s for s in mock_db["scans"] if s.get("id") == scan_id or str(s.get("_id")) == str(scan_id)), None)
+        if scan:
+            scan.update(update_fields)
+            _save_scans_file()
+
         if new_status == "Treated":
             increment_treatment_count(scan_id=scan_id)
-        add_log("info", f"Scan {scan_id} status updated to {new_status}")
-        return jsonify({"success": True, "message": f"Scan updated to {new_status}"})
+        add_log("info", f"Scan {scan_id} progress updated: {update_fields}")
+        return jsonify({"success": True, "message": f"Scan updated", "updated": update_fields})
             
     return jsonify({"error": "Scan not found"}), 404
 
@@ -1662,6 +1708,14 @@ def api_save_treatment_scan():
     image = data.get("image") or ""
     email = (data.get("user_email") or data.get("email") or "mobile_user@stainscan.com").strip().lower()
 
+    checked_steps = data.get("checked_steps")
+    if checked_steps is None:
+        checked_steps = data.get("completed_steps", [])
+    progress_percent = data.get("progress_percent")
+    if progress_percent is None:
+        progress_percent = 100 if status == "Treated" else 0
+    total_steps = data.get("total_steps") or (len(checked_steps) if checked_steps else 0)
+
     scan_doc = {
         "id": scan_id,
         "email": email,
@@ -1670,7 +1724,11 @@ def api_save_treatment_scan():
         "confidence": confidence,
         "status": status,
         "timestamp": timestamp,
-        "image": image
+        "image": image,
+        "checked_steps": checked_steps,
+        "completed_steps": checked_steps,
+        "progress_percent": progress_percent,
+        "total_steps": total_steps
     }
 
     def _op(d):
@@ -1678,14 +1736,19 @@ def api_save_treatment_scan():
         query = {"$or": [{"_id": ObjectId(scan_id)}, {"id": scan_id}]} if ObjectId.is_valid(scan_id) else {"id": scan_id}
         existing = d["scans"].find_one(query)
         if existing:
-            d["scans"].update_one(query, {"$set": {
+            update_data = {
                 "status": status,
                 "stain": stain,
                 "fabric": fabric,
                 "confidence": confidence,
                 "timestamp": timestamp,
-                "image": image or existing.get("image", "")
-            }})
+                "image": image or existing.get("image", ""),
+                "checked_steps": checked_steps,
+                "completed_steps": checked_steps,
+                "progress_percent": progress_percent,
+                "total_steps": total_steps
+            }
+            d["scans"].update_one(query, {"$set": update_data})
             scan_doc["_id"] = str(existing["_id"])
         else:
             res = d["scans"].insert_one(scan_doc)
@@ -1701,13 +1764,17 @@ def api_save_treatment_scan():
         return scan_doc
 
     def _fb():
-        existing = next((s for s in mock_db["scans"] if s.get("id") == scan_id or s.get("_id") == scan_id), None)
+        existing = next((s for s in mock_db["scans"] if s.get("id") == scan_id or str(s.get("_id")) == str(scan_id)), None)
         if existing:
             existing["status"] = status
             existing["stain"] = stain
             existing["fabric"] = fabric
             existing["confidence"] = confidence
             existing["timestamp"] = timestamp
+            existing["checked_steps"] = checked_steps
+            existing["completed_steps"] = checked_steps
+            existing["progress_percent"] = progress_percent
+            existing["total_steps"] = total_steps
             if image:
                 existing["image"] = image
         else:
@@ -1718,18 +1785,25 @@ def api_save_treatment_scan():
     saved = execute_db_operation(_op, fallback_fn=_fb)
 
     # Keep mock_db list in sync
-    existing_mock = next((s for s in mock_db["scans"] if s.get("id") == scan_id or s.get("_id") == scan_id), None)
+    existing_mock = next((s for s in mock_db["scans"] if s.get("id") == scan_id or str(s.get("_id")) == str(scan_id)), None)
     if existing_mock:
         existing_mock["status"] = status
         existing_mock["stain"] = stain
         existing_mock["fabric"] = fabric
         existing_mock["confidence"] = confidence
         existing_mock["timestamp"] = timestamp
+        existing_mock["checked_steps"] = checked_steps
+        existing_mock["completed_steps"] = checked_steps
+        existing_mock["progress_percent"] = progress_percent
+        existing_mock["total_steps"] = total_steps
         if image:
             existing_mock["image"] = image
     else:
         mock_db["scans"].insert(0, scan_doc)
     _save_scans_file()
+
+    if status == "Treated":
+        increment_treatment_count(scan_id=scan_id)
 
     add_log("info", f"Scan {scan_id} saved and treatment completed: {email} ({stain})")
     client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "127.0.0.1").split(",")[0].strip()
@@ -2040,9 +2114,11 @@ def load_model(force_reload=False):
 
         candidate_paths = [
             MODEL_PATH,
+            "stainscan_model_v4_1_improved.keras",
+            "stainscan_model_v4_1_improved.h5",
             "stainscan_model_v3_balanced.keras",
-            "stain_model.keras",
             "stainscan_model_v3_balanced.h5",
+            "stain_model.keras",
             "stain_model.h5",
             "stainscan_model.h5"
         ]

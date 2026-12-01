@@ -18,6 +18,8 @@ __pycache__/
 DataSet/
 
 # Allow tracking weights and logo
+!stainscan_model_v4_1_improved.keras
+!stainscan_model_v4_1_improved.h5
 !stainscan_model_v4_dual.keras
 !stainscan_model_v4_dual.h5
 !stainscan_model_v3_balanced.h5

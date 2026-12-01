@@ -948,6 +948,14 @@ body {
     color: var(--color-success);
 }
 
+.scan-status-tag.in-progress,
+.scan-status-tag.inprogress,
+.scan-status-tag.in_progress {
+    background-color: rgba(59, 130, 246, 0.15);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
 .scan-status-tag.pending {
     background-color: rgba(245, 158, 11, 0.15);
     color: var(--color-warning);
@@ -2384,6 +2392,11 @@ input:checked + .slider:before {
 .step-checklist-item:hover {
     border-color: rgba(255,255,255,0.15);
     background-color: rgba(255, 255, 255, 0.04);
+}
+
+.step-checklist-item.checked {
+    background-color: rgba(16, 185, 129, 0.06);
+    border-color: rgba(16, 185, 129, 0.35);
 }
 
 .step-checkbox {
