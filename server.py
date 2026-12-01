@@ -398,6 +398,157 @@ def detect_fabric_color_from_image(pil_image: Image.Image, cnn_fab_idx: int = No
         print(f"[Fabric Detection] Warning in substrate check: {e}")
         return "White Cotton"
 
+def evaluate_fabric_and_stain_plausibility(pil_image: Image.Image) -> dict:
+    """
+    Out-of-Distribution (OOD) Scene & Clean-Fabric Stain-Presence Guardrail:
+    1. Non-Fabric / Random Scene Check:
+       Rejects non-cotton scenes (laptops, desks, rooms, cluttered backgrounds, digital graphics/screenshots)
+       using darkness coverage, neutral cotton coverage, multi-hue diversity, Lab chromatic spread,
+       extreme localized chromatic spikes, and flat digital-graphic ratios.
+    2. Clean / Unstained Fabric Check:
+       Fits a 2D linear illumination plane across the center 80% square crop to remove room lighting
+       gradients, then verifies whether a genuine localized stain spot (luminance drop or Lab color shift)
+       stands out above the clean cotton weave. Prevents clean white/grey shirts from being misclassified.
+    """
+    default_result = {
+        "is_non_fabric_scene": False,
+        "non_fabric_reasons": [],
+        "is_clean_fabric": False,
+        "clean_reason": None,
+        "dark60": 0.0,
+        "dark85": 0.0,
+        "bright_cotton": 1.0,
+        "active_hue_bins": 0,
+        "lab_cstd": 0.0,
+        "depth_p01": 50.0,
+        "fine_depth_p01": 50.0,
+        "chroma99": 5.0,
+        "flat_pixel_ratio": 0.0,
+        "mean_sat": 0.0,
+        "vivid_ratio": 0.0,
+    }
+    if not CV2_AVAILABLE or cv2 is None:
+        return default_result
+
+    try:
+        im = ImageOps.exif_transpose(pil_image).convert("RGB")
+        im_small = im.copy()
+        im_small.thumbnail((400, 400), Image.BILINEAR)
+        arr = np.array(im_small)
+        h, w = arr.shape[:2]
+        if h < 16 or w < 16:
+            return default_result
+
+        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+        hsv = cv2.cvtColor(arr, cv2.COLOR_RGB2HSV)
+        h_ch, s_ch, v_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+        # 1. Non-Fabric / Random Scene Metrics (full frame)
+        dark60 = float(np.mean(gray < 60))
+        dark85 = float(np.mean(gray < 85))
+        bright_cotton = float(np.mean((gray >= 100) & (s_ch <= 75)))
+
+        bright_pixels = (v_ch >= 60)
+        if np.sum(bright_pixels) > 100:
+            mean_sat = float(np.mean(s_ch[bright_pixels]))
+            vivid_ratio = float(np.mean((s_ch > 110) & bright_pixels))
+        else:
+            mean_sat = 0.0
+            vivid_ratio = 0.0
+
+        sat_mask = (s_ch >= 55) & (v_ch >= 50)
+        if np.sum(sat_mask) > 50:
+            hist_h = np.histogram(h_ch[sat_mask], bins=12, range=(0, 180))[0]
+            active_hue_bins = int(np.sum(hist_h >= max(30, 0.015 * h * w)))
+        else:
+            active_hue_bins = 0
+
+        lab_full = cv2.cvtColor(arr, cv2.COLOR_RGB2LAB).astype(np.float32)
+        lab_cstd = float(np.sqrt(np.std(lab_full[:, :, 1]) ** 2 + np.std(lab_full[:, :, 2]) ** 2))
+
+        # Flat digital / screenshot graphic detector: fraction of pixels with zero local gradient
+        gx = np.abs(np.diff(gray.astype(np.int16), axis=1))
+        gy = np.abs(np.diff(gray.astype(np.int16), axis=0))
+        flat_pixel_ratio = float(np.mean((gx[:-1, :] == 0) & (gy[:, :-1] == 0)))
+
+        # 2. Clean / Unstained Fabric Metrics on center 80% square crop
+        cs = min(h, w)
+        cy, cx = h // 2, w // 2
+        hs = max(8, int(cs * 0.40))
+        crop = arr[max(0, cy - hs) : min(h, cy + hs), max(0, cx - hs) : min(w, cx + hs)]
+        c_gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+        c_lab = cv2.cvtColor(crop, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+        sm = cv2.resize(c_gray, (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+        yy, xx = np.mgrid[0:128, 0:128]
+        xn = (xx - 64.0) / 64.0
+        yn = (yy - 64.0) / 64.0
+        A = np.column_stack([xn.ravel(), yn.ravel(), np.ones(128 * 128)])
+        coef, _, _, _ = np.linalg.lstsq(A, sm.ravel(), rcond=None)
+        plane = (coef[0] * xn + coef[1] * yn + coef[2]).astype(np.float32)
+        resid = sm - plane
+        resid_smooth = cv2.GaussianBlur(resid, (9, 9), 0)
+        resid_fine = cv2.GaussianBlur(resid, (3, 3), 0)
+        depth_p01 = float(-np.percentile(resid_smooth, 1))
+        fine_depth_p01 = float(-np.percentile(resid_fine, 1))
+
+        sm_a = cv2.resize(c_lab[:, :, 1], (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+        sm_b = cv2.resize(c_lab[:, :, 2], (128, 128), interpolation=cv2.INTER_AREA).astype(np.float32)
+        coef_a, _, _, _ = np.linalg.lstsq(A, sm_a.ravel(), rcond=None)
+        coef_b, _, _, _ = np.linalg.lstsq(A, sm_b.ravel(), rcond=None)
+        res_a = cv2.GaussianBlur(sm_a - (coef_a[0] * xn + coef_a[1] * yn + coef_a[2]), (9, 9), 0)
+        res_b = cv2.GaussianBlur(sm_b - (coef_b[0] * xn + coef_b[1] * yn + coef_b[2]), (9, 9), 0)
+        chroma99 = float(np.percentile(np.sqrt(res_a ** 2 + res_b ** 2), 99))
+
+        # Evaluate Non-Fabric / Scene OOD rules
+        non_fabric_reasons = []
+        if mean_sat > 130.0 or vivid_ratio > 0.50:
+            non_fabric_reasons.append(f"vivid_non_fabric(mean_sat={mean_sat:.1f}, vivid={vivid_ratio:.2f})")
+        if dark85 > 0.48 or (dark60 > 0.32 and bright_cotton < 0.45):
+            non_fabric_reasons.append(f"dark_non_cotton_scene(dark85={dark85:.2f}, dark60={dark60:.2f}, cotton={bright_cotton:.2f})")
+        if active_hue_bins >= 4 or lab_cstd > 17.5:
+            non_fabric_reasons.append(f"multicolor_scene(hue_bins={active_hue_bins}, lab_cstd={lab_cstd:.1f})")
+        if chroma99 > 28.0:
+            non_fabric_reasons.append(f"extreme_chroma_spike(chroma99={chroma99:.1f})")
+        if bright_cotton < 0.35 and (dark85 > 0.40 or mean_sat > 110.0):
+            non_fabric_reasons.append(f"low_cotton_substrate(cotton={bright_cotton:.2f}, dark85={dark85:.2f}, mean_sat={mean_sat:.1f})")
+        if flat_pixel_ratio > 0.45:
+            non_fabric_reasons.append(f"digital_flat_graphic(flat_ratio={flat_pixel_ratio:.2f})")
+
+        # Evaluate Clean / Unstained Fabric rule
+        has_visible_stain_blob = (
+            (depth_p01 >= 23.0)
+            or (depth_p01 >= 14.0 and chroma99 >= 3.5)
+            or (fine_depth_p01 >= 30.0)
+        )
+        is_clean_fabric = (not has_visible_stain_blob)
+        clean_reason = (
+            None
+            if has_visible_stain_blob
+            else f"no_visible_stain(depth={depth_p01:.1f}, fine_depth={fine_depth_p01:.1f}, chroma99={chroma99:.1f})"
+        )
+
+        return {
+            "is_non_fabric_scene": len(non_fabric_reasons) > 0,
+            "non_fabric_reasons": non_fabric_reasons,
+            "is_clean_fabric": is_clean_fabric,
+            "clean_reason": clean_reason,
+            "dark60": round(dark60, 3),
+            "dark85": round(dark85, 3),
+            "bright_cotton": round(bright_cotton, 3),
+            "active_hue_bins": int(active_hue_bins),
+            "lab_cstd": round(lab_cstd, 2),
+            "depth_p01": round(depth_p01, 2),
+            "fine_depth_p01": round(fine_depth_p01, 2),
+            "chroma99": round(chroma99, 2),
+            "flat_pixel_ratio": round(flat_pixel_ratio, 3),
+            "mean_sat": round(mean_sat, 2),
+            "vivid_ratio": round(vivid_ratio, 3),
+        }
+    except Exception as e:
+        print(f"[Plausibility Check] Warning: {e}")
+        return default_result
+
 def analyze_stain_colorimetry(pil_image: Image.Image, fabric_color: str = "White Cotton") -> dict:
     """
     Analyzes optical, textural, and chrominance ground truth across the stain's cropped pixel region:
@@ -496,7 +647,7 @@ def analyze_stain_colorimetry(pil_image: Image.Image, fabric_color: str = "White
         dilated = cv2.dilate(stain_mask.astype(np.uint8), kernel, iterations=2)
         halo_ring = (dilated > 0) & (~stain_mask)
         if np.sum(halo_ring) > 20:
-            halo_amber = (h_chan[halo_ring] >= 12) & (h_chan[halo_ring] <= 48) & (s_chan[halo_ring] >= 6)
+            halo_amber = (h_chan[halo_ring] >= 12) & (h_chan[halo_ring] <= 48) & (s_chan[halo_ring] >= 18)
             halo_amber_ratio = float(np.mean(halo_amber))
             sobelx = cv2.Sobel(crop_gray, cv2.CV_64F, 1, 0, ksize=3)
             sobely = cv2.Sobel(crop_gray, cv2.CV_64F, 0, 1, ksize=3)
@@ -607,75 +758,77 @@ def verify_and_disambiguate_stain_physics(pil_image: Image.Image, cnn_label: str
 
         # ─────────────────────────────────────────────────────────────────
         # Deterministic Guardrail Execution:
+        # Preserve authentic CNN probabilities when no override occurs so
+        # Layer 2 confidence & margin OOD checks remain active and honest.
         # ─────────────────────────────────────────────────────────────────
         # Case A: CNN predicted Black Ballpen Ink
         if cnn_label == "Black Ballpen Ink":
             if not has_ink_clustering and blue_ink_ratio < 0.005:
                 if is_soil_crust or (mean_drop >= 45.0 and crust_irregularity >= 0.82 and (amber_ratio >= 0.03 or opaque_ratio >= 0.30)):
                     reason = f"Mud Guardrail override: High opacity earthy soil crust detected ({amber_ratio:.2%}) with absence of genuine ink strokes overriding Black Ballpen Ink on {fabric_color}."
-                    p_mud = max(0.96, float(np.max(cnn_probs)))
-                    p_ink = float(cnn_probs[0]) * 0.04
-                    p_oil = float(cnn_probs[1]) * 0.04
+                    metrics["physics_verified"] = bool(is_soil_crust)
+                    p_mud = max(0.88, float(np.max(cnn_probs)))
+                    p_ink = float(cnn_probs[0]) * 0.08
+                    p_oil = float(cnn_probs[1]) * 0.08
                     new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
                     return "Mud", new_probs, 2, True, reason, metrics
                 elif is_cooking_oil or (deep_opaque_ratio < 0.20 and mean_drop < 48.0):
                     reason = f"Used Cooking Oil Guardrail: Translucent lipid absorption with absence of ink strokes overriding Black Ballpen Ink on {fabric_color}."
-                    p_oil = max(0.96, float(np.max(cnn_probs)))
-                    p_ink = float(cnn_probs[0]) * 0.04
-                    p_mud = float(cnn_probs[2]) * 0.04
+                    metrics["physics_verified"] = bool(is_cooking_oil)
+                    p_oil = max(0.88, float(np.max(cnn_probs)))
+                    p_ink = float(cnn_probs[0]) * 0.08
+                    p_mud = float(cnn_probs[2]) * 0.08
                     new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
                     return "Used Cooking Oil", new_probs, 1, True, reason, metrics
-            # Genuine ink verified
+            # Genuine ink retained (keep authentic CNN probabilities)
+            metrics["physics_verified"] = bool(has_ink_clustering or blue_ink_ratio >= 0.005)
             reason = f"Black Ballpen Ink Guardrail: Deep blue/black ink clustering verified (ink_density={ink_density:.4f}, ink_count={ink_count}, blue_ink={blue_ink_ratio:.4f})."
-            p_ink = max(0.96, float(np.max(cnn_probs)))
-            p_oil = float(cnn_probs[1]) * 0.04
-            p_mud = float(cnn_probs[2]) * 0.04
-            new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
-            return "Black Ballpen Ink", new_probs, 0, False, reason, metrics
+            return "Black Ballpen Ink", cnn_probs, 0, False, reason, metrics
 
         # Case B: CNN predicted Mud
         if cnn_label == "Mud":
             # On Grey Cotton, translucent liquid absorption with amber tone is cooking oil, not solid mud crust
             if is_grey and (is_cooking_oil or (amber_ratio >= 0.50 and deep_opaque_ratio < 0.40)) and not has_ink_clustering:
                 reason = f"Used Cooking Oil Guardrail: Translucent amber lipid diffusion detected on {fabric_color} (amber={amber_ratio:.2%}) overriding Mud."
-                p_oil = max(0.96, float(np.max(cnn_probs)))
-                p_ink = float(cnn_probs[0]) * 0.04
-                p_mud = float(cnn_probs[2]) * 0.04
+                metrics["physics_verified"] = bool(is_cooking_oil)
+                p_oil = max(0.88, float(np.max(cnn_probs)))
+                p_ink = float(cnn_probs[0]) * 0.08
+                p_mud = float(cnn_probs[2]) * 0.08
                 new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
                 return "Used Cooking Oil", new_probs, 1, True, reason, metrics
-            # Retain Mud with verified soil profile
+            # Retain Mud with authentic CNN probabilities
+            metrics["physics_verified"] = bool(is_soil_crust)
             reason = f"Mud Guardrail verified: Earthy soil signatures retained (particle opacity={opaque_ratio:.2f}, mean_drop={mean_drop:.1f}, crust irregularity={crust_irregularity:.2f})."
-            p_mud = max(0.96, float(np.max(cnn_probs)))
-            p_ink = float(cnn_probs[0]) * 0.04
-            p_oil = float(cnn_probs[1]) * 0.04
-            new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
-            return "Mud", new_probs, 2, False, reason, metrics
+            return "Mud", cnn_probs, 2, False, reason, metrics
 
         # Case C: CNN predicted Used Cooking Oil
         if cnn_label == "Used Cooking Oil":
             # Override to ink if genuine ink strokes are present AND NO lipid diffusion halo
             if has_ink_clustering and not has_lipid_halo and (ink_count >= 80 or blue_ink_ratio >= 0.005):
                 reason = f"Black Ballpen Ink Guardrail: Ink strokes detected ({ink_count} px) overriding Cooking Oil."
-                p_ink = max(0.96, float(np.max(cnn_probs)))
-                p_oil = float(cnn_probs[1]) * 0.04
-                p_mud = float(cnn_probs[2]) * 0.04
+                metrics["physics_verified"] = True
+                p_ink = max(0.88, float(np.max(cnn_probs)))
+                p_oil = float(cnn_probs[1]) * 0.08
+                p_mud = float(cnn_probs[2]) * 0.08
                 new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
                 return "Black Ballpen Ink", new_probs, 0, True, reason, metrics
             if is_soil_crust and (deep_opaque_ratio >= 0.40 or opaque_ratio >= 0.75) and (not has_lipid_halo):
                 reason = f"Mud Guardrail override: High opacity earthy soil crust detected ({amber_ratio:.2%}) overriding Cooking Oil."
-                p_mud = max(0.96, float(np.max(cnn_probs)))
-                p_ink = float(cnn_probs[0]) * 0.04
-                p_oil = float(cnn_probs[1]) * 0.04
+                metrics["physics_verified"] = True
+                p_mud = max(0.88, float(np.max(cnn_probs)))
+                p_ink = float(cnn_probs[0]) * 0.08
+                p_oil = float(cnn_probs[1]) * 0.08
                 new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
                 return "Mud", new_probs, 2, True, reason, metrics
-            reason = f"Used Cooking Oil verified: Amber/gold lipid signature confirmed ({amber_ratio:.2%})."
-            p_oil = max(0.96, float(np.max(cnn_probs)))
-            p_ink = float(cnn_probs[0]) * 0.04
-            p_mud = float(cnn_probs[2]) * 0.04
-            new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
-            return "Used Cooking Oil", new_probs, 1, False, reason, metrics
+            metrics["physics_verified"] = bool(is_cooking_oil)
+            if amber_ratio > 0.0 or has_lipid_halo:
+                reason = f"Used Cooking Oil verified: Amber/gold lipid signature confirmed ({amber_ratio:.2%})."
+            else:
+                reason = "Used Cooking Oil retained: Neutral/subtle lipid profile matched CNN signature."
+            return "Used Cooking Oil", cnn_probs, 1, False, reason, metrics
 
         top1 = int(np.argmax(cnn_probs))
+        metrics["physics_verified"] = False
         return cnn_label, cnn_probs, top1, False, "CNN prediction confirmed by colorimetric analysis", metrics
     except Exception as e:
         print(f"[PREDICT] Warning in physical disambiguation: {e}")
@@ -2613,6 +2766,13 @@ def predict():
         except Exception as ood_sat_err:
             print(f"[Predict] Saturation check warning: {ood_sat_err}")
 
+        # Enhanced Non-Fabric Scene & Clean/Unstained Fabric Plausibility Guardrail
+        plausibility = evaluate_fabric_and_stain_plausibility(image)
+        is_non_fabric_scene = bool(plausibility.get("is_non_fabric_scene", False))
+        is_clean_fabric     = bool(plausibility.get("is_clean_fabric", False))
+        non_fabric_reasons  = plausibility.get("non_fabric_reasons", [])
+        clean_reason        = plausibility.get("clean_reason")
+
         # Preprocess uploaded camera/gallery image for CNN inference
         try:
             input_arr = preprocess_image(image)  # (1, 224, 224, 3)
@@ -2712,6 +2872,7 @@ def predict():
         print(f"[THESIS AUDIT] [COLORIMETRIC FULL] {colorimetry_metrics}")
         print(f"[THESIS AUDIT] [FINAL GUARDED] Output: Label='{predicted_label}' ({confidence_percent}%) | Margin={margin_percent}% | Overridden={was_disambiguated}")
         print(f"[THESIS AUDIT] [GUARDRAIL DECISION] Rule: {disambiguation_reason}")
+        print(f"[THESIS AUDIT] [PLAUSIBILITY] non_fabric={is_non_fabric_scene} ({non_fabric_reasons}) | clean_fabric={is_clean_fabric} ({clean_reason}) | depth={plausibility.get('depth_p01')} | chroma99={plausibility.get('chroma99')} | dark85={plausibility.get('dark85')} | cotton={plausibility.get('bright_cotton')} | hbins={plausibility.get('active_hue_bins')} | lab_cstd={plausibility.get('lab_cstd')}")
         print(f"[THESIS AUDIT] [AUDIT CONTEXT] User='{user_email or 'anonymous'}' | IP={client_ip}")
         print(f"[THESIS AUDIT] ==========================================================================")
 
@@ -2730,34 +2891,53 @@ def predict():
             fabric_color = actual_fabric_color
 
         # =========================================================
-        # LAYER 2: SOFTMAX CONFIDENCE THRESHOLD
+        # LAYER 2: RAW SOFTMAX CONFIDENCE, CLEAN FABRIC & OOD GUARDRAILS
         # =========================================================
         MARGIN_THRESHOLD = 0.20  # Minimum separation between top-1 and top-2 classes
-        is_low_confidence = (max_confidence < CONFIDENCE_THRESHOLD)
-        is_narrow_margin  = (margin < MARGIN_THRESHOLD)
-        is_unidentified   = is_low_confidence or is_narrow_margin or is_flat_surface or is_vivid_non_fabric
+        physics_verified = bool(colorimetry_metrics.get("physics_verified", False))
+        # Evaluate confidence & margin against authentic RAW CNN output (before any guardrail boost)
+        # Allow a borderline prediction (raw_conf >= 0.55) only when strict physical stain evidence confirms it.
+        raw_is_low_conf = (raw_max_confidence < CONFIDENCE_THRESHOLD)
+        raw_is_narrow   = (raw_margin < MARGIN_THRESHOLD)
+        physics_rescue  = physics_verified and (raw_max_confidence >= 0.55) and (not is_non_fabric_scene) and (not is_clean_fabric)
+
+        is_low_confidence = raw_is_low_conf and (not physics_rescue)
+        is_narrow_margin  = raw_is_narrow and (not physics_rescue)
+        is_unidentified   = (
+            is_non_fabric_scene
+            or is_vivid_non_fabric
+            or is_clean_fabric
+            or is_flat_surface
+            or is_low_confidence
+            or is_narrow_margin
+        )
 
         fallback_scan_id = "h_" + datetime.utcnow().strftime("%Y%m%d%H%M%S")
 
         if is_unidentified:
             unidentified_title = "Unidentified Object"
-            if is_low_confidence:
+            if is_non_fabric_scene or is_vivid_non_fabric:
+                rejection_message = "Unidentified object. Please scan a clear close-up of a stained white or grey cotton fabric."
+                reject_tag = f"NON-FABRIC SCENE ({', '.join(non_fabric_reasons) if non_fabric_reasons else 'vivid_non_fabric'})"
+            elif is_clean_fabric or is_flat_surface:
+                rejection_message = "No visible stain detected. Garment surface appears clean or unstained."
+                reject_tag = f"CLEAN / UNSTAINED FABRIC ({clean_reason or f'flat_std={contrast_std:.2f}'})"
+            elif is_low_confidence:
                 rejection_message = "Scan rejected: Unrecognized surface pattern or low model certainty."
-            elif is_flat_surface:
-                rejection_message = "No visible stain pattern detected. Garment surface appears clean, uniform, or non-fabric."
-            elif is_vivid_non_fabric:
-                rejection_message = "Pattern or color distribution not recognized as white or grey cotton fabric."
+                reject_tag = f"LOW RAW CONFIDENCE ({raw_max_confidence:.2%} < {CONFIDENCE_THRESHOLD:.0%})"
             elif is_narrow_margin:
-                rejection_message = f"Ambiguous scan. Model uncertainty between stain types (narrow separation of {round(margin*100, 1)}%). Please capture a clearer, centered photo of a stained cotton garment."
+                rejection_message = f"Ambiguous scan. Model uncertainty between stain types (narrow separation of {round(raw_margin*100, 1)}%). Please capture a clearer, centered photo of a stained cotton garment."
+                reject_tag = f"NARROW RAW MARGIN ({raw_margin:.2%} < {MARGIN_THRESHOLD:.0%})"
             else:
                 rejection_message = "Scan rejected: Unrecognized surface pattern or low model certainty."
+                reject_tag = "OOD GUARDRAIL"
 
             scan_id = fallback_scan_id
             try:
                 metrics, scan_id = increment_scan_count(
                     stain_name="Unidentified Object",
                     fabric_name="Unidentified / N/A",
-                    confidence=confidence_percent,
+                    confidence=0,
                     email=user_email,
                     image=data.get("image", "")
                 )
@@ -2765,15 +2945,15 @@ def predict():
                 print(f"[Predict] Warning: Failed to record unidentified scan: {scan_err}")
 
             client_ip = request.headers.get("X-Forwarded-For", request.remote_addr or "127.0.0.1").split(",")[0].strip()
-            print(f"[PREDICT] [OOD REJECTED] Scan rejected by guardrail: stain='Unidentified Object', conf={round(max_confidence, 4)} (<{CONFIDENCE_THRESHOLD}), margin={margin_percent}% | User='{user_email or 'anonymous'}' | IP={client_ip}")
+            print(f"[PREDICT] [OOD REJECTED] {reject_tag} | raw_conf={round(raw_max_confidence, 4)}, raw_margin={raw_margin_percent}% | User='{user_email or 'anonymous'}' | IP={client_ip}")
 
             return jsonify({
                 "id":                   scan_id,
                 "status":               "Unidentified",
                 "is_classified":        False,
                 "is_valid_fabric":      False,
-                "confidence":           max_confidence,
-                "confidence_score":     round(max_confidence, 4),
+                "confidence":           0,
+                "confidence_score":     0.0,
                 "stain_type":           "Unidentified Object",
                 "stain":                unidentified_title,
                 "stain_classification": "Unidentified Object",
@@ -2781,8 +2961,12 @@ def predict():
                 "fabric_color":         "N/A",
                 "fabric_type":          "Unidentified / N/A",
                 "texture_variance":     round(texture_variance, 2),
-                "margin":               margin_percent,
-                "probabilities":        probabilities,
+                "margin":               raw_margin_percent,
+                "probabilities": {
+                    "Black Ballpen Ink": 0.0,
+                    "Used Cooking Oil":  0.0,
+                    "Mud":               0.0
+                },
                 "raw_model_output": {
                     "stain_type":       raw_predicted_label,
                     "confidence":       raw_confidence_percent,
@@ -2790,9 +2974,11 @@ def predict():
                     "probabilities":    raw_probabilities
                 },
                 "guardrail": {
-                    "is_overridden":    was_disambiguated,
-                    "reason":           disambiguation_reason,
-                    "final_stain":      predicted_label
+                    "is_overridden":       was_disambiguated,
+                    "reason":              reject_tag,
+                    "final_stain":         "Unidentified Object",
+                    "is_clean_fabric":     is_clean_fabric,
+                    "is_non_fabric_scene": is_non_fabric_scene
                 },
                 "fabric":               "Unidentified / N/A",
                 "message":              rejection_message,
