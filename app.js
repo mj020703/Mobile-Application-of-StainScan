@@ -324,7 +324,8 @@ const I18N = {
             stain_unknown: "Unknown Stain",
             status_pending: "Pending",
             status_in_progress: "In Progress",
-            status_treated: "Treated"
+            status_treated: "Treated",
+            label_treatment_status: "Treatment Status"
         },
         hil: {
             app_title: "StainScan",
@@ -415,7 +416,8 @@ const I18N = {
             stain_unknown: "Wala Mahibal-an nga Digo",
             status_pending: "Naghulat",
             status_in_progress: "Naga-uswag",
-            status_treated: "Natinluan"
+            status_treated: "Natinluan",
+            label_treatment_status: "Estado sang Pagpaninlo"
         }
     },
     t(key) {
@@ -1240,6 +1242,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const rawStatus = item.status || "Pending";
             const statusClass = rawStatus.toLowerCase().replace(/[\s_]+/g, "-");
             const displayStatus = I18N.tStatus(rawStatus, item.progress_percent);
+            const treatmentStatusLabel = I18N.t("label_treatment_status");
 
             itemEl.innerHTML = `
                 <div class="scan-item-left">
@@ -1251,7 +1254,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 </div>
                 <div class="scan-item-right">
                     <span class="scan-conf">${confVal}% AI</span>
-                    <span class="scan-status-tag ${statusClass}">${displayStatus}</span>
+                    <div class="scan-status-group" aria-label="${treatmentStatusLabel}: ${displayStatus}">
+                        <span class="scan-status-label">${treatmentStatusLabel}</span>
+                        <span class="scan-status-tag ${statusClass}">${displayStatus}</span>
+                    </div>
                 </div>
             `;
 
@@ -1883,6 +1889,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const rawStatus = item.status || "Pending";
             const statusClass = rawStatus.toLowerCase().replace(/[\s_]+/g, "-");
             const displayStatus = I18N.tStatus(rawStatus, item.progress_percent);
+            const treatmentStatusLabel = I18N.t("label_treatment_status");
 
             itemEl.innerHTML = `
                 <div class="scan-item-left">
@@ -1894,7 +1901,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 </div>
                 <div class="scan-item-right">
                     <span class="scan-conf">${confVal}% AI</span>
-                    <span class="scan-status-tag ${statusClass}">${displayStatus}</span>
+                    <div class="scan-status-group" aria-label="${treatmentStatusLabel}: ${displayStatus}">
+                        <span class="scan-status-label">${treatmentStatusLabel}</span>
+                        <span class="scan-status-tag ${statusClass}">${displayStatus}</span>
+                    </div>
                 </div>
             `;
 

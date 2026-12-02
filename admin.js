@@ -452,10 +452,15 @@ document.addEventListener("DOMContentLoaded", () => {
                 recentScans.forEach(scan => {
                     const tr = document.createElement("tr");
                     const dateStr = scan.timestamp ? new Date(scan.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : "Just now";
-                    const isTreated = scan.status === "Treated";
+                    const rawStatus = scan.status || "Pending";
+                    const isTreated = rawStatus === "Treated";
+                    const isInProgress = rawStatus === "In Progress" || rawStatus === "In-Progress" || rawStatus === "in_progress";
+                    const progressSuffix = (isInProgress && scan.progress_percent > 0) ? ` (${scan.progress_percent}%)` : "";
                     const statusBadge = isTreated
                         ? `<span class="badge badge-success"><i class="fas fa-check-circle"></i> Treated</span>`
-                        : `<span class="badge badge-warning"><i class="fas fa-clock"></i> Pending</span>`;
+                        : (isInProgress
+                            ? `<span class="badge badge-info"><i class="fas fa-spinner"></i> In Progress${progressSuffix}</span>`
+                            : `<span class="badge badge-warning"><i class="fas fa-clock"></i> Pending</span>`);
                     
                     const confVal = parseInt(scan.confidence) || 0;
                     const isUnidentified = confVal < 70 || scan.stain === "Unidentified" || scan.stain === "Unidentified Stain" || scan.stain === "Not Classified";
