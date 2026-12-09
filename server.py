@@ -380,6 +380,13 @@ def detect_fabric_color_from_image(pil_image: Image.Image, cnn_fab_idx: int = No
         crop_fab_p50 = float(np.median(crop_gray[fab_mask])) if np.sum(fab_mask) > 0 else 180.0
 
         # 3. Substrate Decision:
+        # Neutral grey cotton under bright overhead light can reach g_p80=189-190 while keeping g_p50 <= 175
+        # and low achromatic channel spread (excludes warm/cool-tinted White Cotton like live_user_scan_7)
+        garment_rgb = arr[garment_mask].astype(float)
+        garment_rgb_diff = float(np.mean(np.max(garment_rgb, axis=1) - np.min(garment_rgb, axis=1)))
+        if cnn_fab_idx == 1 and cnn_fab_conf >= 70.0 and g_p50 <= 175.0 and g_p80 <= 190.0 and crop_fab_p50 <= 187.0 and garment_rgb_diff < 18.0:
+            return "Grey Cotton"
+
         # Solid white cotton highlight luminance is >= 189.0 (191.0 - 255.0 across all physical user garments)
         # Heather grey cotton has highlight luminance <= 186.0 (143.0 - 186.0)
         if g_p80 >= 189.0 or crop_fab_p50 >= 189.0:
@@ -659,10 +666,24 @@ def analyze_stain_colorimetry(pil_image: Image.Image, fabric_color: str = "White
             if (halo_amber_ratio > 0.15) and (boundary_grad < 35.0) and (halo_drop < 20.0):
                 has_translucent_lipid_halo = True
 
-    # Warmth (Red - Blue)
+    # Warmth (Red - Blue) & Olive-Yellow Lipid vs Red-Brown Earthy Chrominance
     r_mean = float(np.mean(crop_bgr[:, :, 2][stain_mask > 0])) if num_stain_pixels > 0 else 0.0
     b_mean = float(np.mean(crop_bgr[:, :, 0][stain_mask > 0])) if num_stain_pixels > 0 else 0.0
     warmth_diff = r_mean - b_mean
+
+    if num_stain_pixels > 0:
+        crop_lab = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        lab_a_mean = float(np.mean(crop_lab[:, :, 1][stain_mask > 0]) - 128.0)
+        lab_b_mean = float(np.mean(crop_lab[:, :, 2][stain_mask > 0]) - 128.0)
+        sat_p90 = float(np.percentile(s_chan[stain_mask > 0], 90))
+        low_red_brown_ratio = float(np.mean((h_chan[stain_mask > 0] <= 17) & (s_chan[stain_mask > 0] >= 20)))
+        olive_hue_ratio = float(np.mean((h_chan[stain_mask > 0] >= 18) & (h_chan[stain_mask > 0] <= 48) & (s_chan[stain_mask > 0] >= 15)))
+    else:
+        lab_a_mean = 0.0
+        lab_b_mean = 0.0
+        sat_p90 = 0.0
+        low_red_brown_ratio = 0.0
+        olive_hue_ratio = 0.0
 
     return {
         "p90": round(float(p90), 2),
@@ -683,6 +704,11 @@ def analyze_stain_colorimetry(pil_image: Image.Image, fabric_color: str = "White
         "crust_irregularity": round(float(crust_irregularity), 4),
         "warmth_diff": round(float(warmth_diff), 2),
         "boundary_grad": round(float(boundary_grad), 2),
+        "lab_a_mean": round(float(lab_a_mean), 2),
+        "lab_b_mean": round(float(lab_b_mean), 2),
+        "sat_p90": round(float(sat_p90), 1),
+        "low_red_brown_ratio": round(float(low_red_brown_ratio), 4),
+        "olive_hue_ratio": round(float(olive_hue_ratio), 4),
         "fabric_color": str(fabric_color)
     }
 
@@ -787,10 +813,31 @@ def verify_and_disambiguate_stain_physics(pil_image: Image.Image, cnn_label: str
 
         # Case B: CNN predicted Mud
         if cnn_label == "Mud":
-            # On Grey Cotton, translucent liquid absorption with amber tone is cooking oil, not solid mud crust
-            if is_grey and (is_cooking_oil or (amber_ratio >= 0.50 and deep_opaque_ratio < 0.40)) and not has_ink_clustering:
-                reason = f"Used Cooking Oil Guardrail: Translucent amber lipid diffusion detected on {fabric_color} (amber={amber_ratio:.2%}) overriding Mud."
-                metrics["physics_verified"] = bool(is_cooking_oil)
+            # On Grey Cotton, translucent liquid absorption with amber/olive lipid tone (without
+            # reddish-brown soil hue or dense earthy particle shadows) is cooking oil, not mud crust.
+            olive_hue_ratio = metrics.get("olive_hue_ratio", 0.0)
+            low_red_brown_ratio = metrics.get("low_red_brown_ratio", 1.0)
+            lab_a_mean = metrics.get("lab_a_mean", 0.0)
+            lab_b_mean = metrics.get("lab_b_mean", 0.0)
+            sat_p90 = metrics.get("sat_p90", 99.0)
+            is_grey_olive_lipid = (
+                (olive_hue_ratio >= 0.30) and
+                (low_red_brown_ratio <= 0.05) and
+                (lab_a_mean <= -0.35) and
+                (lab_b_mean >= 1.5) and
+                (sat_p90 <= 58.0) and
+                (ink_density < 0.010) and
+                (blue_ink_ratio < 0.005)
+            )
+            if is_grey and (is_grey_olive_lipid or ((is_cooking_oil or (amber_ratio >= 0.50 and deep_opaque_ratio < 0.40)) and not has_ink_clustering)):
+                if is_grey_olive_lipid and not is_cooking_oil:
+                    reason = (
+                        f"Used Cooking Oil Guardrail: Olive-amber lipid soak detected on {fabric_color} "
+                        f"(olive={olive_hue_ratio:.2%}, red_brown={low_red_brown_ratio:.2%}, Lab_a={lab_a_mean:.2f}) overriding Mud."
+                    )
+                else:
+                    reason = f"Used Cooking Oil Guardrail: Translucent amber lipid diffusion detected on {fabric_color} (amber={amber_ratio:.2%}) overriding Mud."
+                metrics["physics_verified"] = bool(is_cooking_oil or is_grey_olive_lipid)
                 p_oil = max(0.88, float(np.max(cnn_probs)))
                 p_ink = float(cnn_probs[0]) * 0.08
                 p_mud = float(cnn_probs[2]) * 0.08
