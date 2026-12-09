@@ -30,6 +30,8 @@ COPY index.html .
 COPY app.js .
 COPY style.css .
 COPY stainscan_logo.png .
+COPY stainscan_model_v4_2_improved.keras .
+COPY stainscan_model_v4_2_improved.h5 .
 COPY stainscan_model_v4_1_improved.keras .
 COPY stainscan_model_v4_1_improved.h5 .
 COPY stainscan_model_v3_balanced.keras .

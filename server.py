@@ -45,7 +45,7 @@ except Exception as cv_err:
     cv2 = None
 
 IMAGE_SIZE           = (224, 224)                 # Exact match with MobileNetV2 input shape
-MODEL_PATH           = "stainscan_model_v4_1_improved.keras"  # Primary retrained model file
+MODEL_PATH           = "stainscan_model_v4_2_improved.keras"  # Primary retrained model file
 CONFIDENCE_THRESHOLD = 0.70                       # 70% confidence threshold for Out-of-Distribution guardrail (accommodates mobile angles/lighting)
 LOADED_MODEL_FILE    = None
 LAST_MODEL_ERROR     = None
@@ -786,10 +786,15 @@ def verify_and_disambiguate_stain_physics(pil_image: Image.Image, cnn_label: str
         # Deterministic Guardrail Execution:
         # Preserve authentic CNN probabilities when no override occurs so
         # Layer 2 confidence & margin OOD checks remain active and honest.
+        # Only override Black Ballpen Ink (Case A) or Used Cooking Oil (Case C)
+        # when the CNN itself is uncertain (< 0.85), preventing false overrides
+        # on high-confidence v4.2 predictions (e.g. dark oil shadows or thin ink lines).
         # ─────────────────────────────────────────────────────────────────
+        cnn_max_prob = float(np.max(cnn_probs))
+
         # Case A: CNN predicted Black Ballpen Ink
         if cnn_label == "Black Ballpen Ink":
-            if not has_ink_clustering and blue_ink_ratio < 0.005:
+            if cnn_max_prob < 0.85 and not has_ink_clustering and blue_ink_ratio < 0.005:
                 if is_soil_crust or (mean_drop >= 45.0 and crust_irregularity >= 0.82 and (amber_ratio >= 0.03 or opaque_ratio >= 0.30)):
                     reason = f"Mud Guardrail override: High opacity earthy soil crust detected ({amber_ratio:.2%}) with absence of genuine ink strokes overriding Black Ballpen Ink on {fabric_color}."
                     metrics["physics_verified"] = bool(is_soil_crust)
@@ -850,23 +855,24 @@ def verify_and_disambiguate_stain_physics(pil_image: Image.Image, cnn_label: str
 
         # Case C: CNN predicted Used Cooking Oil
         if cnn_label == "Used Cooking Oil":
-            # Override to ink if genuine ink strokes are present AND NO lipid diffusion halo
-            if has_ink_clustering and not has_lipid_halo and (ink_count >= 80 or blue_ink_ratio >= 0.005):
-                reason = f"Black Ballpen Ink Guardrail: Ink strokes detected ({ink_count} px) overriding Cooking Oil."
-                metrics["physics_verified"] = True
-                p_ink = max(0.88, float(np.max(cnn_probs)))
-                p_oil = float(cnn_probs[1]) * 0.08
-                p_mud = float(cnn_probs[2]) * 0.08
-                new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
-                return "Black Ballpen Ink", new_probs, 0, True, reason, metrics
-            if is_soil_crust and (deep_opaque_ratio >= 0.40 or opaque_ratio >= 0.75) and (not has_lipid_halo):
-                reason = f"Mud Guardrail override: High opacity earthy soil crust detected ({amber_ratio:.2%}) overriding Cooking Oil."
-                metrics["physics_verified"] = True
-                p_mud = max(0.88, float(np.max(cnn_probs)))
-                p_ink = float(cnn_probs[0]) * 0.08
-                p_oil = float(cnn_probs[1]) * 0.08
-                new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
-                return "Mud", new_probs, 2, True, reason, metrics
+            if cnn_max_prob < 0.85:
+                # Override to ink only when CNN is uncertain AND genuine ink strokes are present without lipid halo
+                if has_ink_clustering and not has_lipid_halo and (ink_count >= 80 or blue_ink_ratio >= 0.005):
+                    reason = f"Black Ballpen Ink Guardrail: Ink strokes detected ({ink_count} px) overriding Cooking Oil."
+                    metrics["physics_verified"] = True
+                    p_ink = max(0.88, float(np.max(cnn_probs)))
+                    p_oil = float(cnn_probs[1]) * 0.08
+                    p_mud = float(cnn_probs[2]) * 0.08
+                    new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
+                    return "Black Ballpen Ink", new_probs, 0, True, reason, metrics
+                if is_soil_crust and (deep_opaque_ratio >= 0.40 or opaque_ratio >= 0.75) and (not has_lipid_halo):
+                    reason = f"Mud Guardrail override: High opacity earthy soil crust detected ({amber_ratio:.2%}) overriding Cooking Oil."
+                    metrics["physics_verified"] = True
+                    p_mud = max(0.88, float(np.max(cnn_probs)))
+                    p_ink = float(cnn_probs[0]) * 0.08
+                    p_oil = float(cnn_probs[1]) * 0.08
+                    new_probs = np.array([p_ink, p_oil, p_mud]) / (p_ink + p_oil + p_mud)
+                    return "Mud", new_probs, 2, True, reason, metrics
             metrics["physics_verified"] = bool(is_cooking_oil)
             if amber_ratio > 0.0 or has_lipid_halo:
                 reason = f"Used Cooking Oil verified: Amber/gold lipid signature confirmed ({amber_ratio:.2%})."
@@ -2314,6 +2320,8 @@ def load_model(force_reload=False):
 
         candidate_paths = [
             MODEL_PATH,
+            "stainscan_model_v4_2_improved.keras",
+            "stainscan_model_v4_2_improved.h5",
             "stainscan_model_v4_1_improved.keras",
             "stainscan_model_v4_1_improved.h5",
             "stainscan_model_v3_balanced.keras",
