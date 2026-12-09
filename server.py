@@ -343,20 +343,22 @@ def detect_fabric_color_from_image(pil_image: Image.Image, cnn_fab_idx: int = No
     """
     Table-Invariant Garment Substrate Fabric Detection (White Cotton vs Heather Grey Cotton):
     Segments out external background/table surfaces (gray < 115) and evaluates unstained
-    garment substrate luminance (g_p80, crop_fab_p50) and heather weave texture.
-    Prevents external surfaces (dark desks, table grain) and large dark stains from biasing fabric detection.
+    garment substrate luminance (g_p80, g_p50, crop_fab_p50) alongside corner heather-melange
+    weave texture (Laplacian/mean ratio and luminance spread).
+    Resists bright LED highlights on heather grey cotton and avoids trusting uncalibrated
+    CNN fabric head predictions when clear pixel/texture evidence indicates Grey Cotton.
     """
     try:
         im = ImageOps.exif_transpose(pil_image).convert("RGB")
-        arr = np.array(im)
-        h, w, _ = arr.shape
-        
+        w, h = im.size
+        im_s = im.copy()
+        im_s.thumbnail((480, 480), Image.BILINEAR)
+        arr = np.array(im_s)
+
         if CV2_AVAILABLE and cv2 is not None:
             gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-            lap_full = cv2.Laplacian(gray, cv2.CV_64F)
         else:
             gray = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]).astype(np.uint8)
-            lap_full = np.zeros_like(gray, dtype=float)
 
         # 1. Garment segmentation: isolate fabric substrate from dark table (< 115)
         garment_mask = (gray >= 115)
@@ -367,31 +369,61 @@ def detect_fabric_color_from_image(pil_image: Image.Image, cnn_fab_idx: int = No
         g_p80 = float(np.percentile(garment_gray, 80))
         g_p50 = float(np.percentile(garment_gray, 50))
 
-        # 2. Viewfinder center crop
-        c_size = min(h, w)
-        cy, cx = h // 2, w // 2
-        hs = c_size // 2
-        crop_gray = gray[cy - hs : cy + hs, cx - hs : cx + hs]
-        crop_p60 = float(np.percentile(crop_gray, 60))
-        crop_p98 = float(np.percentile(crop_gray, 98))
-        fab_mask = (crop_gray >= crop_p60) & (crop_gray <= crop_p98)
+        # 2. Viewfinder square crop & unstained corner melange texture
+        min_dim = min(w, h)
+        left, top = (w - min_dim) // 2, (h - min_dim) // 2
+        crop = im.crop((left, top, left + min_dim, top + min_dim)).resize((300, 300), Image.BILINEAR)
+        c_arr = np.array(crop)
+        if CV2_AVAILABLE and cv2 is not None:
+            c_gray = cv2.cvtColor(c_arr, cv2.COLOR_RGB2GRAY)
+            lap = cv2.Laplacian(c_gray, cv2.CV_64F)
+        else:
+            c_gray = (0.299 * c_arr[:, :, 0] + 0.587 * c_arr[:, :, 1] + 0.114 * c_arr[:, :, 2]).astype(np.uint8)
+            lap = np.zeros_like(c_gray, dtype=float)
+
+        crop_p60 = float(np.percentile(c_gray, 60))
+        crop_p98 = float(np.percentile(c_gray, 98))
+        fab_mask = (c_gray >= crop_p60) & (c_gray <= crop_p98)
         if np.sum(fab_mask) < 50:
-            fab_mask = (crop_gray >= crop_p60)
-        crop_fab_p50 = float(np.median(crop_gray[fab_mask])) if np.sum(fab_mask) > 0 else 180.0
+            fab_mask = (c_gray >= crop_p60)
+        crop_fab_p50 = float(np.median(c_gray[fab_mask])) if np.sum(fab_mask) > 0 else 180.0
+
+        cw = 45
+        corners = [c_arr[0:cw, 0:cw], c_arr[0:cw, 300 - cw : 300], c_arr[300 - cw : 300, 0:cw], c_arr[300 - cw : 300, 300 - cw : 300]]
+        lap_corners = [lap[0:cw, 0:cw], lap[0:cw, 300 - cw : 300], lap[300 - cw : 300, 0:cw], lap[300 - cw : 300, 300 - cw : 300]]
+        c_stats = []
+        for c, lc in zip(corners, lap_corners):
+            cg = cv2.cvtColor(c, cv2.COLOR_RGB2GRAY) if (CV2_AVAILABLE and cv2 is not None) else (0.299 * c[:, :, 0] + 0.587 * c[:, :, 1] + 0.114 * c[:, :, 2])
+            rgb_d = float(np.mean(np.max(c.astype(float), axis=2) - np.min(c.astype(float), axis=2)))
+            p10, p50, p90 = np.percentile(cg, [10, 50, 90])
+            lvar = float(np.var(lc))
+            c_stats.append((float(p50), float(p10), float(p90), float(p90 - p10), lvar / max(1.0, float(np.mean(cg))), rgb_d))
+
+        c_stats.sort(key=lambda x: -x[0])
+        top2 = c_stats[:2]
+        top2_p50 = float(np.mean([x[0] for x in top2]))
+        top2_spr = float(np.mean([x[3] for x in top2]))
+        top2_mel = float(np.mean([x[4] for x in top2]))
+        top2_rgb = float(np.mean([x[5] for x in top2]))
 
         # 3. Substrate Decision:
-        # Solid white cotton highlight luminance is >= 189.0 (191.0 - 255.0 across all physical user garments)
-        # Heather grey cotton has highlight luminance <= 186.0 (143.0 - 186.0)
-        if g_p80 >= 189.0 or crop_fab_p50 >= 189.0:
+        # Warm/cool chromatic lighting cast or unmistakably bright white substrate
+        if top2_rgb >= 20.0 or (g_p80 >= 191.0 and g_p50 >= 175.0) or (top2_p50 >= 200.0 and g_p50 >= 173.0):
             return "White Cotton"
 
-        # If CNN fabric head is confident Grey Cotton on mid-tone fabric
-        if cnn_fab_idx == 1 and cnn_fab_conf >= 70.0 and g_p80 <= 187.0:
+        # Smooth uniform plain white weave even in dim indoor lighting
+        if g_p50 >= 150.0 and top2_mel < 0.34 and top2_spr <= 16.5:
+            return "White Cotton"
+
+        # Heather grey melange fiber signature (salt-and-pepper yarn spread + mid-tone luminance)
+        if g_p50 <= 176.0 and top2_mel >= 0.35 and top2_spr >= 15.0 and top2_rgb <= 18.0:
             return "Grey Cotton"
 
-        # CNN White Cotton head agreement
-        if cnn_fab_idx == 0 and cnn_fab_conf >= 70.0:
+        # Borderline luminance tiebreaker
+        if g_p80 >= 189.0 or crop_fab_p50 >= 188.0:
             return "White Cotton"
+        if cnn_fab_idx == 1 and cnn_fab_conf >= 70.0 and g_p80 <= 188.0:
+            return "Grey Cotton"
 
         return "Grey Cotton" if g_p80 <= 187.0 else "White Cotton"
     except Exception as e:
@@ -803,9 +835,14 @@ def verify_and_disambiguate_stain_physics(pil_image: Image.Image, cnn_label: str
 
         # Case C: CNN predicted Used Cooking Oil
         if cnn_label == "Used Cooking Oil":
-            # Override to ink if genuine ink strokes are present AND NO lipid diffusion halo
-            if has_ink_clustering and not has_lipid_halo and (ink_count >= 80 or blue_ink_ratio >= 0.005):
-                reason = f"Black Ballpen Ink Guardrail: Ink strokes detected ({ink_count} px) overriding Cooking Oil."
+            # Require unmistakable ink evidence (blue dye OR dense cool carbon strokes) before
+            # overriding Used Cooking Oil -> Black Ballpen Ink so dark oil soaks on grey cotton aren't flipped.
+            strong_ink_override = (not has_lipid_halo) and (
+                (blue_ink_ratio >= 0.005 and ink_count >= 50 and amber_ratio < 0.025) or
+                (ink_count >= 300 and ink_density >= 0.015 and min_gray <= 35 and p5_gray <= 55 and amber_ratio < 0.025 and warmth_diff < 3.0)
+            )
+            if strong_ink_override:
+                reason = f"Black Ballpen Ink Guardrail: Ink strokes detected ({ink_count} px, blue={blue_ink_ratio:.4f}) overriding Cooking Oil."
                 metrics["physics_verified"] = True
                 p_ink = max(0.88, float(np.max(cnn_probs)))
                 p_oil = float(cnn_probs[1]) * 0.08
