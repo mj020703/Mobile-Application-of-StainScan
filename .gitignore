@@ -42,3 +42,4 @@ scans.json
 *.tmp
 
 *.bak
+admin_dist/

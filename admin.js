@@ -448,7 +448,9 @@ document.addEventListener("DOMContentLoaded", () => {
                 scansTableBody.innerHTML = `<tr><td colspan="6" style="text-align:center; padding:24px; color:var(--text-muted);">No mobile scans logged yet. Perform a scan on your mobile phone to see it appear here!</td></tr>`;
             } else {
                 // Show most recent scans first (up to 15)
-                const recentScans = [...history].reverse().slice(0, 15);
+                const recentScans = [...history]
+                    .sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0))
+                    .slice(0, 15);
                 recentScans.forEach(scan => {
                     const tr = document.createElement("tr");
                     const dateStr = scan.timestamp ? new Date(scan.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : "Just now";
@@ -463,7 +465,7 @@ document.addEventListener("DOMContentLoaded", () => {
                             : `<span class="badge badge-warning"><i class="fas fa-clock"></i> Pending</span>`);
                     
                     const confVal = parseInt(scan.confidence) || 0;
-                    const isUnidentified = confVal < 70 || scan.stain === "Unidentified" || scan.stain === "Unidentified Stain" || scan.stain === "Not Classified";
+                    const isUnidentified = confVal < 70 || scan.stain === "Unidentified" || scan.stain === "Unidentified Object" || scan.stain === "Unidentified Stain" || scan.stain === "Not Classified";
                     const displayStain = isUnidentified ? "Unidentified" : (scan.stain || "Unknown");
 
                     let stainColor = "#ef4444";
